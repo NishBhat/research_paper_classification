@@ -1,4 +1,4 @@
-"""Capstone 3 (Research): ReAct loop that screens papers by latency and F1 limits."""
+"""Capstone 3 (Research): ReAct loop that screens papers by latency, F1, Pareto optimality, and integrity."""
 
 from __future__ import annotations
 
@@ -36,15 +36,16 @@ def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
                 "content": (
                     "Output ONLY a single raw JSON object starting with '{' and ending with '}'. "
                     "Never write text outside JSON. "
-                    'Schema: {"thought": "...", "tool": "list_dir|read_papers|query_standards|write_report|FINAL_ANSWER", "args": {...}}. '
-                    "Tools: list_dir(directory), read_papers(filepath), query_standards(query_text), write_report(filepath, content), FINAL_ANSWER(). "
-                    "Use relative workspace paths (e.g. 'data', 'out/research_report.md') and keep report under 150 words."
+                    'Schema: {"thought": "...", "tool": "list_dir|read_papers|query_standards|rank_integrity_and_citations|compute_pareto_frontier|write_report|FINAL_ANSWER", "args": {...}}. '
+                    "Tools: list_dir(directory), read_papers(filepath), query_standards(query_text), "
+                    "rank_integrity_and_citations(filepath), compute_pareto_frontier(filepath), write_report(filepath, content), FINAL_ANSWER(). "
+                    "Use relative workspace paths (e.g. 'data/paper_abstracts.json', 'out/research_report.md') and keep report under 220 words."
                 ),
             },
-            {"role": "user", "content": json.dumps({"goal": goal, "precedents": precedents, "trace": trace[-5:]})},
+            {"role": "user", "content": json.dumps({"goal": goal, "precedents": precedents, "trace": trace[-6:]})},
         ],
         "temperature": 0.1,
-        "max_tokens": 550,
+        "max_tokens": 650,
         "response_format": {"type": "json_object"},
     }
     if "qwen" in model.lower():
@@ -56,7 +57,7 @@ def _llm_decide(goal: str, trace: list[dict], precedents: list[dict]) -> dict:
             req_body["messages"] = payload["messages"] + [
                 {"role": "user", "content": "Return ONLY a valid JSON object starting with '{'. No prose."}
             ]
-            req_body["max_tokens"] = 700
+            req_body["max_tokens"] = 750
         resp = requests.post(
             "https://api.groq.com/openai/v1/chat/completions",
             headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
@@ -89,20 +90,86 @@ def _mock_decide(step: int, trace: list[dict], precedents: list[dict], papers_re
             target = papers_rel if (papers_rel != "data/paper_abstracts.json") else f"data/{entries[0]}" if entries else papers_rel
             return {"thought": f"Inspect discovered literature file {target}.", "tool": "read_papers", "args": {"filepath": target}}
 
+    used_tools = {r["tool"] for r in trace if r["observation"].get("ok")}
     paper_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "read_papers" and r["observation"].get("ok")), {})
+    active_file = paper_obs.get("filepath", papers_rel)
+
+    if "query_standards" not in used_tools:
+        return {"thought": "Check target latency, F1, and integrity benchmark rules.", "tool": "query_standards", "args": {"query_text": "latency_ms f1_score plagiarism similarity threshold"}}
+    if "compute_pareto_frontier" not in used_tools:
+        return {"thought": "Compute Pareto-optimal latency vs F1 frontier.", "tool": "compute_pareto_frontier", "args": {"filepath": active_file}}
+    if "rank_integrity_and_citations" not in used_tools:
+        return {"thought": "Rank studies by similarity ceiling and citation impact.", "tool": "rank_integrity_and_citations", "args": {"filepath": active_file}}
+
     records = paper_obs.get("records", [])
     quarantined = paper_obs.get("quarantined", [])
-    if step <= (2 if warm else 4) and not any(r["tool"] == "query_standards" for r in trace):
-        return {"thought": "Check target latency and F1 benchmark criteria.", "tool": "query_standards", "args": {"query_text": "latency_ms and f1_score threshold"}}
+    pareto_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "compute_pareto_frontier" and r["observation"].get("ok")), {})
+    integrity_obs = next((r["observation"] for r in reversed(trace) if r["tool"] == "rank_integrity_and_citations" and r["observation"].get("ok")), {})
 
-    qualified = [r["paper_id"] for r in records if r.get("latency_ms", 999) <= 50.0 and r.get("f1_score", 0) >= 0.85]
+    qualified = [r["paper_id"] for r in records if float(r.get("latency_ms", 999)) <= 50.0 and float(r.get("f1_score", 0)) >= 0.85]
+    pareto_ids = [p["paper_id"] for p in pareto_obs.get("pareto_frontier", [])]
+    flagged_ids = [f["paper_id"] for f in integrity_obs.get("flagged_studies", [])]
+    top_verified = [
+        f"{s['paper_id']} (sim={s['integrity']['similarity_pct']}%, cites/yr={s['impact']['citations_per_year']}, TRL={s['quality']['trl']})"
+        for s in integrity_obs.get("ranked_studies", [])[:3]
+    ]
+
+    title_map = {r["paper_id"]: r.get("title", "Untitled") for r in records}
+    pareto_rows = "\n".join(
+        f"| `{p['paper_id']}` | {p['title']} | {p['latency_ms']} ms | {p['f1_score']:.2f} | {p['tier']} |"
+        for p in pareto_obs.get("pareto_frontier", [])
+    ) or "| — | None | — | — | — |"
+
+    verified_rows = "\n".join(
+        f"| `{s['paper_id']}` | {s['title']} | {s['integrity']['similarity_pct'] if s['integrity']['similarity_pct'] is not None else 'N/A'}% | "
+        f"{s['impact']['citation_count'] if s['impact']['citation_count'] is not None else 'N/A'} ({s['impact']['citations_per_year'] or 'N/A'}/yr) | "
+        f"TRL-{s['quality']['trl'] or '?'} ({s['quality']['reproducibility']}) |"
+        for s in integrity_obs.get("ranked_studies", [])[:5]
+    ) or "| — | None | — | — | — |"
+
+    flagged_rows = "\n".join(
+        f"| `{f['paper_id']}` | {f['title']} | {f['integrity']['similarity_pct']}% | `{f['integrity']['status']}` |"
+        for f in integrity_obs.get("flagged_studies", [])
+    ) or "| — | None | — | — |"
+
+    quarantined_rows = "\n".join(
+        f"| `{q.get('paper_id', 'UNKNOWN')}` | `{q.get('reason', 'invalid')}` |"
+        for q in quarantined
+    ) or "| — | None |"
+
     report = (
-        "# ECE Literature Benchmark Synthesis\n\n"
-        f"- **Papers Evaluated**: {len(records)}\n"
-        f"- **Quarantined Corrupt Entries**: {len(quarantined)}\n"
-        f"- **Production-Ready Studies**: {', '.join(qualified) if qualified else 'None'}\n"
+        "# Multi-Dimensional Edge ECE Literature Benchmark Report\n\n"
+        "> **Disclaimer:** Evaluated on synthetic/demo records. Similarity thresholds are illustrative screening rules requiring human review.\n\n"
+        "## Executive Summary\n"
+        f"- **Valid Studies Evaluated:** {len(records)} | **SLA-Qualified (`<=50 ms`, `F1 >= 0.85`):** {len(qualified)} | **Quarantined:** {len(quarantined)}\n"
+        f"- **All SLA-Qualified IDs:** {', '.join(f'`{pid}`' for pid in qualified) if qualified else 'None'}\n\n"
+        "## 1. Technical Performance & Pareto Frontier\n"
+        "| Paper ID | Study Title | Latency | F1 Score | Deployment Tier |\n"
+        "| :--- | :--- | :---: | :---: | :--- |\n"
+        f"{pareto_rows}\n\n"
+        "## 2. Top Verified Studies (Integrity, Impact & Quality)\n"
+        "| Paper ID | Study Title | Similarity | Citations (Rate) | Readiness & Reproducibility |\n"
+        "| :--- | :--- | :---: | :---: | :--- |\n"
+        f"{verified_rows}\n\n"
+        "## 3. Integrity Review Flags & Quarantined Records\n"
+        "### Flagged for Human Integrity Review\n"
+        "| Paper ID | Study Title | Similarity | Flag Reason |\n"
+        "| :--- | :--- | :---: | :--- |\n"
+        f"{flagged_rows}\n\n"
+        "### Quarantined Data Faults\n"
+        "| Paper ID | Quarantine Reason |\n"
+        "| :--- | :--- |\n"
+        f"{quarantined_rows}\n\n"
+        "## 4. Roadmap & Future Architecture Extensions\n"
+        "- **Live PDF Ingestion:** Parse downloaded IEEE/arXiv PDFs (`pypdf`/`pymupdf`) into structured JSON records.\n"
+        "- **Scholarly API Enrichment:** Query Semantic Scholar / OpenAlex APIs for live citation velocity and retraction status.\n"
+        "- **Advanced Quality Metrics:** Field-Weighted Citation Impact (FWCI), citation sentiment, and automated methodology scoring.\n"
     )
-    return {"thought": "Generate cited literature synthesis report.", "tool": "write_report", "args": {"filepath": "out/research_report.md", "content": report}}
+    return {
+        "thought": "Write the synthesized multi-dimensional ECE literature benchmark report.",
+        "tool": "write_report",
+        "args": {"filepath": "out/research_report.md", "content": report},
+    }
 
 
 def run_agent(
@@ -110,7 +177,7 @@ def run_agent(
     workdir: Path | None = None,
     db_dir: Path | None = None,
     papers_rel: str = "data/paper_abstracts.json",
-    max_steps: int = 10,
+    max_steps: int = 12,
     mock_llm: bool = False,
 ) -> dict:
     workdir = workdir or Path(__file__).resolve().parent
@@ -152,7 +219,7 @@ def run_agent(
 
     trace_path = workdir / "trace.jsonl"
     trace_path.write_text("\n".join(json.dumps(r) for r in trace) + "\n", encoding="utf-8")
-    lesson = f"Inspect '{papers_rel}' in data/ directly before applying edge F1/latency benchmarks."
+    lesson = f"Inspect '{papers_rel}' in data/ directly before running Pareto and integrity benchmarks."
     mem.store_aar(goal, lesson, len(trace))
     return {"goal": goal, "steps": len(trace), "recalled": len(precedents), "trace_path": str(trace_path)}
 
